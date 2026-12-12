@@ -42,12 +42,12 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(asyncio, 'sleep', new=AsyncMock()):
             await namespace['sync_dividend_announcements'](True)
             self.assertEqual(state['history']['Gate']['cursor'], 7)
-            self.assertEqual(len(state['records']), 24)
+            self.assertEqual(len(state['records']), 18)
             await namespace['sync_dividend_announcements'](True)
         self.assertEqual(state['history']['Gate']['cursor'], 12)
         self.assertEqual(calls.count(('Gate', 1)), 2)
         self.assertEqual(calls.count(('Gate', 7)), 1)
-        self.assertEqual(len(state['records']), 44)
+        self.assertEqual(len(state['records']), 33)
 
 
 if __name__ == '__main__':

@@ -89,6 +89,13 @@ class GatePriceTests(unittest.TestCase):
         self.assertNotIn("Gate ·", text)
         self.assertIn("SPACEHOODUSDT", text)
 
+    def test_premarket_oura_is_not_filtered(self):
+        metadata = self.contract(contract_type="stocks", is_pre_market=True)
+        found = monitor.signals([{'contract': 'OURA_USDT', 'last': '70', 'mark_price': '50'}],
+                                {'OURA_USDT': metadata}, Decimal(20), [])
+        self.assertTrue(found[0]['triggered'])
+        self.assertIn('RWA · акции · премаркет', monitor.alert_text(found[0], 'now'))
+
 
 class GatePriceWorkerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -105,6 +112,18 @@ class GatePriceWorkerTests(unittest.IsolatedAsyncioTestCase):
     def signal(self, deviation):
         return {"contract": "BTC_USDT", "deviation": Decimal(str(deviation)),
                 "triggered": abs(deviation) >= 5, "last": Decimal(150), "mark": Decimal(100), "metadata": {}}
+
+    async def test_snapshot_covers_silent_premarket_without_overwriting_websocket(self):
+        book = self.book()
+        book.contracts = {'OURA_USDT': {'status': 'trading', 'contract_type': 'stocks', 'is_pre_market': True}}
+        rows = [{'contract': 'OURA_USDT', 'last': '70', 'mark_price': '50'}]
+        self.assertEqual(monitor.apply_snapshot(book, rows, 100, 101), 1)
+        self.assertEqual(book.latest['OURA_USDT']['deviation'], Decimal(40))
+        fresh = monitor.signals([{'contract': 'OURA_USDT', 'last': '80', 'mark_price': '50'}], book.contracts, Decimal(5), [])
+        book.update(fresh, 120)
+        self.assertEqual(monitor.apply_snapshot(book, rows, 119, 121), 0)
+        self.assertEqual(book.latest['OURA_USDT']['deviation'], Decimal(60))
+        self.assertEqual(monitor.apply_snapshot(book, rows, 135, 136), 1)
 
     async def test_500_ticks_are_coalesced_into_three_notifications(self):
         book = self.book()

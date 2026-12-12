@@ -42,7 +42,7 @@ class Tables(HTMLParser):
 def fetch_article(url):
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.hostname not in {
-            "www.bitget.com", "www.gate.com", "www.mexc.com", "www.binance.com"}:
+            "www.bitget.com", "www.gate.com", "www.binance.com"}:
         raise ValueError("Unsupported announcement host")
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:

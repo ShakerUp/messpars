@@ -34,8 +34,8 @@ from telethon.tl.types import (
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, CallbackQueryHandler, MessageHandler, filters
 from stock_calendar import build_snapshot, load_state as load_stock_calendar_state, save_state as save_stock_calendar_state, due_reminders, format_russian_date, STATE_FILE as STOCK_CALENDAR_STATE_FILE
-from mexc_announcements import parse_mexc_announcements
 import gate_price_monitor as gate_prices
+import binance_stock_calendar as binance_calendar
 from dividend_announcements import parse_article as parse_dividend_article, fetch_article as fetch_dividend_article, merge_snapshot, STATE_FILE as DIVIDEND_ANNOUNCEMENTS_STATE_FILE
 
 # ====== НАСТРОЙКА ЛОГИРОВАНИЯ ======
@@ -70,7 +70,6 @@ BINANCE_ANNOUNCEMENTS_STATE_FILE = 'binance_announcements_state.json'
 EXCHANGE_ANNOUNCEMENTS_STATE_FILES = {
     "Bitget": "bitget_announcements_state.json",
     "Gate": "gate_announcements_state.json",
-    "MEXC": "mexc_announcements_state.json",
 }
 DB_FILE = 'bot_data.db'
 MAX_FILE_SIZE = 50 * 1024 * 1024
@@ -93,9 +92,7 @@ PRESENCE_NIGHT_CHECK_SECONDS = int(os.getenv("PRESENCE_NIGHT_CHECK_SECONDS", "60
 PRESENCE_JITTER_SECONDS = int(os.getenv("PRESENCE_JITTER_SECONDS", "15"))
 
 # ====== BINANCE ANNOUNCEMENTS CONFIG ======
-BINANCE_ANNOUNCEMENTS_POLL_SECONDS = max(
-    15, int(os.getenv("BINANCE_ANNOUNCEMENTS_POLL_SECONDS", "30"))
-)
+BINANCE_ANNOUNCEMENTS_POLL_SECONDS = 60
 BINANCE_ANNOUNCEMENTS_PAGE_SIZE = max(
     20, min(100, int(os.getenv("BINANCE_ANNOUNCEMENTS_PAGE_SIZE", "50")))
 )
@@ -110,10 +107,7 @@ BITGET_ANNOUNCEMENTS_URL = "https://api.bitget.com/api/v2/public/annoucements"
 BITGET_SEARCH_MAX_PAGES = 100
 BITGET_SEARCH_MAX_SECONDS = 45
 GATE_ANNOUNCEMENTS_URL = "https://api.gateio.ws/api/v4/ann/list_article"
-MEXC_ANNOUNCEMENTS_URL = "https://api.mexc.com/api/v3/announcements"
-EXCHANGE_ANNOUNCEMENTS_POLL_SECONDS = max(
-    30, int(os.getenv("EXCHANGE_ANNOUNCEMENTS_POLL_SECONDS", "60"))
-)
+EXCHANGE_ANNOUNCEMENTS_POLL_SECONDS = 60
 
 # ====== BROWSER SHARE RELAY CONFIG ======
 BROWSER_RELAY_ENABLED = os.getenv("BROWSER_RELAY_ENABLED", "0").strip().lower() in {
@@ -138,6 +132,7 @@ DEFAULT_BOT_SETTINGS = {
     "binance_announcements_enabled": False,
     "exchange_dividends_enabled": False,
     "announcements_enabled": False,
+    "binance_stock_calendar_enabled": True,
     "binance_announcements_keywords": [],
     "binance_announcements_target_chat_id": None,
     "binance_announcements_target_topic_id": None,
@@ -202,6 +197,7 @@ def load_bot_settings() -> dict:
     )
     settings["exchange_dividends_enabled"] = bool(settings.get("exchange_dividends_enabled"))
     settings["stock_calendar_enabled"] = bool(settings.get("stock_calendar_enabled"))
+    settings["binance_stock_calendar_enabled"] = bool(settings.get("binance_stock_calendar_enabled", True))
     settings["gate_price_enabled"] = bool(settings.get("gate_price_enabled"))
     threshold = gate_prices.number(settings.get("gate_price_threshold_pct"))
     settings["gate_price_threshold_pct"] = float(threshold) if threshold and gate_prices.number("0.01") <= threshold <= 10000 else 5.0
@@ -807,31 +803,7 @@ async def fetch_exchange_announcements(source: str) -> list[dict]:
             {"page": "1", "size": "50", "lang": "en", "pinned": 0},
         )
         return parse_gate_announcements(payload)
-    if source == "MEXC":
-        articles, _ = await fetch_mexc_announcement_page(1)
-        return articles
     raise ValueError(f"Неизвестный источник: {source}")
-
-async def fetch_mexc_announcement_page(page: int) -> tuple[list[dict], int]:
-    url = f"{MEXC_ANNOUNCEMENTS_URL}?{urllib.parse.urlencode({'language': 'en-US', 'page': page, 'limit': 50})}"
-    payload = await asyncio.to_thread(_exchange_http_json_sync, url)
-    return parse_mexc_announcements(payload)
-
-async def search_mexc_announcements(keywords: list[str], limit: int = 10) -> tuple[list[dict], bool]:
-    matches = []
-    seen_codes = set()
-    for page_number in range(1, 11):
-        if page_number > 1:
-            await asyncio.sleep(0.45)
-        articles, total_pages = await fetch_mexc_announcement_page(page_number)
-        for article in articles:
-            if article["code"] not in seen_codes:
-                seen_codes.add(article["code"])
-                if exchange_announcement_matches(article, keywords):
-                    matches.append(article)
-        if len(matches) >= limit or page_number >= total_pages or not articles:
-            return matches[:limit], True
-    return matches, False
 
 async def search_bitget_announcements(keywords: list[str], limit: int = 10) -> tuple[list[dict], bool]:
     matches = []
@@ -1885,7 +1857,7 @@ async def create_backup_archive() -> str | None:
                         BINANCE_ANNOUNCEMENTS_STATE_FILE,
                         arcname=BINANCE_ANNOUNCEMENTS_STATE_FILE,
                     )
-                for state_file in (*EXCHANGE_ANNOUNCEMENTS_STATE_FILES.values(), DIVIDEND_ANNOUNCEMENTS_STATE_FILE, gate_prices.STATE_FILE):
+                for state_file in (*EXCHANGE_ANNOUNCEMENTS_STATE_FILES.values(), DIVIDEND_ANNOUNCEMENTS_STATE_FILE, gate_prices.STATE_FILE, binance_calendar.STATE_FILE):
                     if os.path.exists(state_file):
                         zf.write(state_file, arcname=state_file)
                 if os.path.exists(STOCK_CALENDAR_STATE_FILE):
@@ -1987,7 +1959,7 @@ async def handle_admin_document(update: Update, context: ContextTypes.DEFAULT_TY
                     zf.extract(BOT_SETTINGS_FILE, path='.')
                 if BINANCE_ANNOUNCEMENTS_STATE_FILE in names:
                     zf.extract(BINANCE_ANNOUNCEMENTS_STATE_FILE, path='.')
-                for state_file in (*EXCHANGE_ANNOUNCEMENTS_STATE_FILES.values(), DIVIDEND_ANNOUNCEMENTS_STATE_FILE, gate_prices.STATE_FILE):
+                for state_file in (*EXCHANGE_ANNOUNCEMENTS_STATE_FILES.values(), DIVIDEND_ANNOUNCEMENTS_STATE_FILE, gate_prices.STATE_FILE, binance_calendar.STATE_FILE):
                     if state_file in names:
                         zf.extract(state_file, path='.')
                 if STOCK_CALENDAR_STATE_FILE in names:
@@ -2138,9 +2110,6 @@ async def dividend_history_page(source, cursor=None):
         articles = parse_gate_announcements(payload)
         total = int(payload["data"].get("total") or 0)
         return articles, page + 1 if articles and page * 50 < total else None
-    if source == "MEXC":
-        articles, total_pages = await fetch_mexc_announcement_page(page)
-        return articles, page + 1 if articles and page < total_pages else None
     articles = [{**a, "source": "Binance", "url": binance_announcement_url(a["code"])}
                 for a in await fetch_binance_announcements(page_size=50, page_number=page)]
     return articles, page + 1 if articles else None
@@ -2149,15 +2118,18 @@ async def dividend_history_page(source, cursor=None):
 async def sync_dividend_announcements(force=False):
     state = load_stock_calendar_state(DIVIDEND_ANNOUNCEMENTS_STATE_FILE)
     if not force and time.time() - state.get("checked_at", 0) < 300:
-        return state.get("records", [])
-    records = state.get("records", [])
+        return [r for r in state.get("records", []) if r.get("source") != "MEXC"]
+    records = [r for r in state.get("records", []) if r.get("source") != "MEXC"]
     processed = state.get("processed", {})
     if not isinstance(processed, dict):
         processed = {}
     history = state.setdefault("history", {})
     inventory = state.setdefault("articles", {})
+    inventory = {url: article for url, article in inventory.items() if article.get("source") != "MEXC"}
+    state["articles"] = inventory
+    history.pop("MEXC", None)
     attempts = state.setdefault("attempts", {})
-    for source in ("Bitget", "Gate", "MEXC", "Binance"):
+    for source in ("Bitget", "Gate", "Binance"):
         try:
             articles, first_cursor = await dividend_history_page(source)
             progress = history.setdefault(source, {"cursor": first_cursor, "complete": first_cursor is None})
@@ -2456,7 +2428,7 @@ async def show_gate_price_menu(query):
         f"Порог: ±{settings['gate_price_threshold_pct']:g}% от справедливой цены\n"
         f"Чат: {target_text}\n"
         f"Blacklist: {escape(blocked)}\n"
-        "Цены: WebSocket · повтор: 15 мин.\n"
+        "Цены: WebSocket + резерв REST · повтор: 15 мин.\n"
         "Рост на 10 п.п. · cooldown уведомлений: 3 сек.\n"
         "USDT-контракты · RWA и крипта"
     )
@@ -2586,13 +2558,17 @@ async def show_binance_announcements_menu(query):
     )
     text = (
         "📰 <b>Анонсы бирж</b>\n\n"
-        f"Binance, Bitget, Gate, MEXC: {'✅ ВКЛ' if enabled else '⛔ ВЫКЛ'}\n"
+        f"Binance, Bitget, Gate: {'✅ ВКЛ' if enabled else '⛔ ВЫКЛ'}\n"
         f"Ключевые слова: {keywords_text}\n"
         f"Куда отправлять: {target_text}\n"
-        f"Интервал: Binance {BINANCE_ANNOUNCEMENTS_POLL_SECONDS} сек., "
-        f"Bitget/Gate/MEXC {EXCHANGE_ANNOUNCEMENTS_POLL_SECONDS} сек.\n\n"
-        "Поиск по четырём биржам: <code>/announcements дивиденды</code>"
+        "Интервал: 60 сек.\n"
+        f"Binance Stock Calendar: {'ВКЛ' if settings['binance_stock_calendar_enabled'] else 'ВЫКЛ'}\n\n"
+        "Поиск по трём биржам: <code>/announcements дивиденды</code>"
     )
+    if binance_calendar.HEALTH.get("checked_at"):
+        text += "\nКалендарь проверен: " + escape(binance_calendar.HEALTH["checked_at"])
+    if binance_calendar.HEALTH.get("error"):
+        text += "\nКалендарь: " + escape(binance_calendar.HEALTH["error"])
     keyboard = [
         [InlineKeyboardButton(
             "⛔ ВЫКЛЮЧИТЬ МОНИТОР" if enabled else "✅ ВКЛЮЧИТЬ МОНИТОР",
@@ -2600,6 +2576,7 @@ async def show_binance_announcements_menu(query):
         )],
         [InlineKeyboardButton("🔎 ИЗМЕНИТЬ КЛЮЧИ", callback_data="bot_binance_keywords")],
         [InlineKeyboardButton("🎯 ИЗМЕНИТЬ ЧАТ / ТОПИК", callback_data="bot_binance_target")],
+        [InlineKeyboardButton("ВЫКЛЮЧИТЬ STOCK CALENDAR" if settings["binance_stock_calendar_enabled"] else "ВКЛЮЧИТЬ STOCK CALENDAR", callback_data="binance_calendar_toggle")],
         [InlineKeyboardButton("⬅️ Назад", callback_data="bot_settings")],
     ]
     await query.edit_message_text(
@@ -2859,6 +2836,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
 
+    elif data == "binance_calendar_toggle":
+        settings = load_bot_settings()
+        settings["binance_stock_calendar_enabled"] = not settings["binance_stock_calendar_enabled"]
+        save_bot_settings(settings)
+        await show_binance_announcements_menu(query)
+
     elif data == "bot_binance_settings":
         await show_binance_announcements_menu(query)
 
@@ -2897,7 +2880,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_edit_state[query.from_user.id] = {"mode": "binance_keywords"}
         await query.message.reply_text(
             "📝 Введите ключевые слова через запятую или каждое с новой строки.\n\n"
-            "Все четыре биржи проверяют эти ключи; совпадение любого отправит уведомление.\n"
+            "Все три биржи проверяют эти ключи; совпадение любого отправит уведомление.\n"
             "Пример: `dividend, split`\n"
             "Чтобы очистить список, отправьте `0`.",
             parse_mode="Markdown",
@@ -3689,6 +3672,14 @@ def log_full_message(event, tag="NEW"):
     except Exception as e:
         logger.error(f"[LOG ERROR] {e}")
 
+async def send_binance_calendar_alert(settings, text):
+    target = {"chat_id": settings["binance_announcements_target_chat_id"]}
+    if settings.get("binance_announcements_target_topic_id"):
+        target["message_thread_id"] = settings["binance_announcements_target_topic_id"]
+    await bot_app.bot.send_message(**target, text=text, parse_mode="HTML",
+                                   link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+
 async def main():
     global client, bot_app
     migrate_announcements_settings()
@@ -3732,6 +3723,7 @@ async def main():
     await client.start()
     presence_task = asyncio.create_task(presence_emulation_loop())
     binance_announcements_task = asyncio.create_task(binance_announcements_loop())
+    binance_calendar_task = asyncio.create_task(binance_calendar.monitor(load_bot_settings, send_binance_calendar_alert, ZoneInfo("Europe/Kyiv")))
     exchange_announcements_tasks = [
         asyncio.create_task(exchange_announcements_loop(source))
         for source in EXCHANGE_ANNOUNCEMENTS_STATE_FILES
@@ -3749,6 +3741,7 @@ async def main():
         await stop_browser_share_relay()
         presence_task.cancel()
         binance_announcements_task.cancel()
+        binance_calendar_task.cancel()
         for task in exchange_announcements_tasks:
             task.cancel()
         stock_calendar_task.cancel()
@@ -3756,6 +3749,7 @@ async def main():
         await asyncio.gather(
             presence_task,
             binance_announcements_task,
+            binance_calendar_task,
             *exchange_announcements_tasks,
             stock_calendar_task,
             gate_price_task,
@@ -3797,20 +3791,18 @@ async def cmd_announcements(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    await update.message.reply_text("⏳ Ищу анонсы Binance, Bitget, Gate и MEXC. Поиск Bitget может занять до минуты...")
-    sources = ("Binance", "Bitget", "Gate", "MEXC")
+    await update.message.reply_text("⏳ Ищу анонсы Binance, Bitget и Gate. Поиск Bitget может занять до минуты...")
+    sources = ("Binance", "Bitget", "Gate")
     expanded_keywords = expand_announcement_keywords(keywords)
     results = await asyncio.gather(
         fetch_binance_announcements(),
         search_bitget_announcements(expanded_keywords),
         fetch_exchange_announcements("Gate"),
-        search_mexc_announcements(expanded_keywords),
         return_exceptions=True,
     )
     matches = []
     failed_sources = []
     bitget_search_complete = True
-    mexc_search_complete = True
     for source, result in zip(sources, results):
         if isinstance(result, BaseException):
             logger.error(f"[{source.upper()} SEARCH ERROR] {result}")
@@ -3826,9 +3818,6 @@ async def cmd_announcements(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif source == "Bitget":
             found, bitget_search_complete = result
             matches.extend(found)
-        elif source == "MEXC":
-            found, mexc_search_complete = result
-            matches.extend(found)
         else:
             matches.extend(
                 article for article in result
@@ -3842,9 +3831,8 @@ async def cmd_announcements(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not matches:
         await update.message.reply_text(
             "Совпадений среди просмотренных анонсов не найдено. "
-            "Bitget/Gate: заголовок и краткое описание; MEXC: заголовок; Binance: также текст."
+            "Bitget/Gate: заголовок и краткое описание; Binance: также текст."
             + (" Поиск Bitget ограничен по времени/глубине и не охватил всю доступную ленту." if not bitget_search_complete else "")
-            + (" Поиск MEXC ограничен последними 500 анонсами." if not mexc_search_complete else "")
             + (" Недоступны: " + ", ".join(failed_sources) + "." if failed_sources else "")
         )
         return
@@ -3866,8 +3854,6 @@ async def cmd_announcements(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("Недоступны: " + ", ".join(failed_sources))
     if not bitget_search_complete:
         lines.append("Bitget: поиск остановлен по лимиту времени/глубины; возможны более старые совпадения.")
-    if not mexc_search_complete:
-        lines.append("MEXC: поиск ограничен последними 500 анонсами; возможны более старые совпадения.")
 
     await update.message.reply_text(
         "\n".join(lines),

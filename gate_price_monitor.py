@@ -17,6 +17,7 @@ WS_URL = "wss://fx-ws.gateio.ws/v4/ws/usdt"
 COOLDOWN_SECONDS = 15 * 60
 MIN_ALERT_SECONDS = 3
 GROWTH_POINTS = Decimal("10")
+SNAPSHOT_INTERVAL_SECONDS = 15
 HEALTH = {}
 POSITION_LIMITS = {}
 logger = logging.getLogger(__name__)
@@ -121,6 +122,8 @@ def alert_text(signal, detected_at):
     category = metadata.get("contract_type")
     kind = "RWA · " + RWA_TYPES[category] if category in RWA_TYPES else (
         "Крипта" if category in {"", "crypto"} else "Тип не определён")
+    if metadata.get("is_pre_market"):
+        kind += " · премаркет"
     leverage, limit = number(metadata.get("leverage_max")), number(metadata.get("position_limit"))
     leverage_text = f"{leverage:g}x" if leverage else "нет данных"
     limit_text = f"{limit:,.0f} $".replace(",", " ") if limit else "нет данных"
@@ -142,6 +145,7 @@ class AlertBook:
         self.latest = {}
         self.episodes = {}
         self.settings = {}
+        self.contracts = {}
         self.threshold = None
         self.dirty = False
 
@@ -210,6 +214,7 @@ async def receive_prices(book):
             contracts = {r["name"]: r for r in rows if is_active_contract(r)}
             if not contracts:
                 raise ValueError("Gate returned no active contracts")
+            book.contracts = contracts
             HEALTH["status"] = "Подключение WebSocket"
             async with connect(WS_URL, ping_interval=20, ping_timeout=20, max_size=8 * 1024 * 1024) as ws:
                 names = sorted(contracts)
@@ -258,6 +263,40 @@ async def receive_prices(book):
             book.latest.clear()
 
 
+def apply_snapshot(book, tickers, started_at, received_at):
+    if not book.enabled:
+        return 0
+    found = signals(tickers, book.contracts, book.threshold, set(book.settings.get("gate_price_blacklist", [])))
+    silent = []
+    for signal in found:
+        previous = book.latest.get(signal["contract"])
+        # An HTTP response must never overwrite ticks received while it was in flight.
+        if previous and started_at - previous["received_at"] < SNAPSHOT_INTERVAL_SECONDS:
+            continue
+        silent.append(signal)
+    book.update(silent, received_at)
+    return len(silent)
+
+
+async def receive_snapshots(book):
+    while True:
+        try:
+            if not book.enabled or not book.contracts:
+                await asyncio.sleep(0.5)
+                continue
+            started_at = time.time()
+            tickers = await asyncio.to_thread(get_json, BASE_URL + "/tickers")
+            if not isinstance(tickers, list) or not tickers:
+                raise ValueError("Gate ticker snapshot unavailable")
+            count = apply_snapshot(book, tickers, started_at, time.time())
+            HEALTH.update(snapshot_at=datetime.now(timezone.utc).isoformat(), snapshot_count=count)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[GATE PRICE SNAPSHOT] %s", exc)
+        await asyncio.sleep(SNAPSHOT_INTERVAL_SECONDS)
+
+
 async def dispatch_alerts(book, send, kyiv_zone):
     if not book.enabled:
         return
@@ -292,6 +331,7 @@ async def monitor(load_settings, send, kyiv_zone):
     book = AlertBook(load_state(STATE_FILE))
     book.configure(load_settings())
     receiver = asyncio.create_task(receive_prices(book))
+    snapshots = asyncio.create_task(receive_snapshots(book))
     try:
         while True:
             try:
@@ -309,4 +349,5 @@ async def monitor(load_settings, send, kyiv_zone):
             await asyncio.sleep(0.1)
     finally:
         receiver.cancel()
-        await asyncio.gather(receiver, return_exceptions=True)
+        snapshots.cancel()
+        await asyncio.gather(receiver, snapshots, return_exceptions=True)
