@@ -2562,7 +2562,7 @@ async def show_binance_announcements_menu(query):
         f"Ключевые слова: {keywords_text}\n"
         f"Куда отправлять: {target_text}\n"
         "Интервал: 60 сек.\n"
-        f"Binance Stock Calendar: {'ВКЛ' if settings['binance_stock_calendar_enabled'] else 'ВЫКЛ'}\n\n"
+        f"Binance Stock Calendar · дивиденды: {'ВКЛ' if settings['binance_stock_calendar_enabled'] else 'ВЫКЛ'}\n\n"
         "Поиск по трём биржам: <code>/announcements дивиденды</code>"
     )
     if binance_calendar.HEALTH.get("checked_at"):

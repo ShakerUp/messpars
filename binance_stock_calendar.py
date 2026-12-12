@@ -1,4 +1,4 @@
-"""Watch the same public dividend and earnings feeds used by Binance Stocks."""
+"""Watch upcoming dividends in the public Binance Stocks calendar."""
 
 import asyncio
 from collections import defaultdict
@@ -17,24 +17,38 @@ POLL_SECONDS = 60
 PAGE_URL = "https://www.binance.com/en/stocks/calendar"
 PATHS = {
     "dividends": "/bapi/equity/v1/public/equity/corporate-actions/dividends/by-date-range",
-    "earnings": "/bapi/equity/v1/public/equity/earnings/by-date-range",
 }
 FIELDS = {
-    "dividends": ("exDividendDate", "paymentDate", "dividendAmount", "currency", "recordDate",
-                  "declarationDate", "frequency", "distributionType", "splitAdjustedAmount"),
-    "earnings": ("date", "time", "dateStatus", "fiscalYear", "fiscalPeriod", "currency",
-                 "estimatedEps", "actualEps", "estimatedRevenue", "actualRevenue"),
+    "dividends": ("exDividendDate", "paymentDate", "dividendAmount", "currency"),
 }
-NUMBERS = {"dividendAmount", "splitAdjustedAmount", "estimatedEps", "actualEps", "estimatedRevenue", "actualRevenue"}
+NUMBERS = {"dividendAmount"}
 HEALTH = {}
 logger = logging.getLogger(__name__)
 
 
 def event_date(row):
-    return row.get("exDividendDate") or row.get("date")
+    return row.get("exDividendDate")
+
+
+def is_upcoming(row, today):
+    return event_date(row) >= today or (row.get("paymentDate") or "") >= today
+
+
+def dividend_groups(groups):
+    result = {}
+    for key, rows in groups.items():
+        if not key.startswith("dividends:"):
+            continue
+        dividends = [row for row in rows if row.get("kind") == "dividends"]
+        if dividends:
+            normalized = parse_events({"code": "000000", "data": dividends}, "dividends")
+            result[key] = sorted(normalized, key=lambda row: (event_date(row), json.dumps(row, sort_keys=True)))
+    return result
 
 
 def parse_events(payload, kind):
+    if kind != "dividends":
+        raise ValueError("Only dividends are supported")
     if not isinstance(payload, dict) or payload.get("code") != "000000" or not isinstance(payload.get("data"), list):
         raise ValueError(f"Binance {kind}: invalid calendar response")
     rows = []
@@ -58,7 +72,8 @@ def parse_events(payload, kind):
 
 
 def fetch_calendar(today, get=get_json):
-    start, end = today - timedelta(days=7), today + timedelta(days=90)
+    # Keep recent ex-dates when the associated cash payment is still upcoming.
+    start, end = today - timedelta(days=30), today + timedelta(days=90)
     requests = []
     day = start
     while day <= end:
@@ -78,19 +93,20 @@ def fetch_calendar(today, get=get_json):
     with ThreadPoolExecutor(max_workers=4) as pool:
         for rows in pool.map(fetch, requests):
             for row in rows:
-                if start.isoformat() <= event_date(row) <= end.isoformat():
+                if start.isoformat() <= event_date(row) <= end.isoformat() and is_upcoming(row, today.isoformat()):
                     groups[row["kind"] + ":" + row["assetCode"]].append(row)
     groups = {key: sorted(rows, key=lambda row: (event_date(row), json.dumps(row, sort_keys=True))) for key, rows in groups.items()}
-    return {"start": start.isoformat(), "end": end.isoformat(), "groups": groups}
+    return {"start": start.isoformat(), "end": end.isoformat(), "today": today.isoformat(), "groups": groups}
 
 
 def changes(previous, snapshot, blacklist=()):
-    old_groups = previous.get("groups", {})
-    new_groups = snapshot["groups"]
+    old_groups = dividend_groups(previous.get("groups", {}))
+    new_groups = dividend_groups(snapshot["groups"])
+    today = snapshot.get("today", snapshot["start"])
     for key in sorted(old_groups.keys() | new_groups.keys()):
-        old = [row for row in old_groups.get(key, []) if snapshot["start"] <= event_date(row) <= snapshot["end"]]
-        new = new_groups.get(key, [])
-        if old == new:
+        old = [row for row in old_groups.get(key, []) if snapshot["start"] <= event_date(row) <= snapshot["end"] and is_upcoming(row, today)]
+        new = [row for row in new_groups.get(key, []) if is_upcoming(row, today)]
+        if old == new or not new:
             continue
         row = (new or old)[0]
         if row["symbol"] in blacklist:
@@ -99,26 +115,15 @@ def changes(previous, snapshot, blacklist=()):
 
 
 def describe(row):
-    if row["kind"] == "dividends":
-        text = f"Экс: {row['exDividendDate']} · {row.get('dividendAmount') or '—'} {row.get('currency') or ''}"
-        text += f" · выплата: {row.get('paymentDate') or 'не указана'}"
-        for field, label in (("recordDate", "реестр"), ("declarationDate", "объявлено"), ("distributionType", "тип")):
-            if row.get(field) is not None:
-                text += f" · {label}: {row[field]}"
-    else:
-        text = f"{row['date']} {row.get('time') or ''} (время календаря) · {row.get('fiscalPeriod') or ''} {row.get('fiscalYear') or ''}"
-        for field, label in (("dateStatus", "статус даты"), ("estimatedEps", "EPS прогноз"), ("actualEps", "EPS факт"),
-                             ("estimatedRevenue", "выручка прогноз"), ("actualRevenue", "выручка факт")):
-            if row.get(field) is not None:
-                text += f" · {label}: {row[field]}"
+    text = f"Экс: {row['exDividendDate']} · {row.get('dividendAmount') or '—'} {row.get('currency') or ''}"
+    text += f" · выплата: {row.get('paymentDate') or 'не указана'}"
     return escape(text)
 
 
 def notification(old, new):
     row = (new or old)[0]
-    title = "Новое событие" if not old else "Изменение события" if new else "Запись больше не отображается"
-    kind = "Дивиденды" if row["kind"] == "dividends" else "Отчётность / выручка"
-    lines = [f"<b>Binance Stock Calendar · {title}</b>", f"<b>{escape(row['symbol'])} · {kind}</b>", ""]
+    title = "Новые дивиденды" if not old else "Изменение дивидендов"
+    lines = [f"<b>Binance Stock Calendar · {title}</b>", f"<b>{escape(row['symbol'])} · Дивиденды</b>", ""]
     if old:
         lines += ["Было:"] + [describe(r) for r in old[:5]]
     if new:
@@ -136,12 +141,15 @@ def notification(old, new):
 
 
 async def process_snapshot(state, snapshot, send, blacklist=()):
+    # Preserve the dividend baseline while silently dropping legacy earnings state.
+    state["groups"] = dividend_groups(state.get("groups", {}))
+    state.pop("missing", None)
+    snapshot = {**snapshot, "groups": dividend_groups(snapshot["groups"])}
     if not state.get("initialized"):
-        state.update(initialized=True, groups=snapshot["groups"], missing={})
+        state.update(initialized=True, groups=snapshot["groups"])
         save_state(state, STATE_FILE)
         return
     previous = {"groups": state.get("groups", {})}
-    missing = state.setdefault("missing", {})
     pending = list(changes(previous, snapshot, blacklist))
     changed_keys = {key for key, _, _ in pending}
     # Expired events and blacklisted symbols are advanced silently.
@@ -151,13 +159,8 @@ async def process_snapshot(state, snapshot, send, blacklist=()):
                 state["groups"][key] = snapshot["groups"][key]
             else:
                 state["groups"].pop(key, None)
-            missing.pop(key, None)
     sent = 0
     for key, old, new in pending:
-        if not new:
-            missing[key] = missing.get(key, 0) + 1
-            if missing[key] < 2:
-                continue
         if sent >= 20:
             break
         await send(notification(old, new))
@@ -165,7 +168,6 @@ async def process_snapshot(state, snapshot, send, blacklist=()):
             state["groups"][key] = new
         else:
             state["groups"].pop(key, None)
-        missing.pop(key, None)
         save_state(state, STATE_FILE)
         sent += 1
     save_state(state, STATE_FILE)
