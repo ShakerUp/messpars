@@ -45,13 +45,16 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(list(calendar.changes(old, snapshot([event("1.12")]))), [])
         changed = list(calendar.changes(old, snapshot([event("1.2", payment="2026-12-21")])))
         text = calendar.notification(changed[0][1], changed[0][2])
-        self.assertIn("2026-12-20", text)
-        self.assertIn("2026-12-21", text)
+        self.assertIn("1.12 USD", text)
+        self.assertIn("1.2 USD", text)
+        self.assertNotIn("2026-12-20", text)
+        self.assertNotIn("2026-12-21", text)
+        self.assertEqual(list(calendar.changes(old, snapshot([event(payment="2026-12-21")]))), [])
         self.assertEqual(list(calendar.changes(old, snapshot([event("1.2")]), ["BX"])), [])
 
     def test_partial_api_failure_does_not_return_partial_snapshot(self):
         def get(url, params):
-            if params['startDate'] > '2026-12-01':
+            if params['startDate'] > '2026-12-13':
                 return {"code": "000002", "data": None}
             return {"code": "000000", "data": [event()]}
         with self.assertRaises(ValueError):
@@ -65,15 +68,17 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(list(calendar.changes(old, new)), [])
         self.assertTrue(list(calendar.changes(old, snapshot([event(ex_date='2026-12-16')]))))
 
-    def test_completed_dividends_excluded_but_upcoming_payment_included(self):
+    def test_past_ex_dates_excluded_even_when_payment_is_upcoming(self):
         def get(url, params):
             rows = [event(ex_date='2026-12-01', payment='2026-12-20'),
-                    event(ex_date='2026-12-01', payment='2026-12-02', amount='2')]
+                    event(ex_date='2026-12-01', payment='2026-12-02', amount='2'),
+                    event(ex_date='2026-12-13', payment='2026-12-21', amount='3')]
             return {'code': '000000', 'data': [row for row in rows if params['startDate'] <= row['exDividendDate'] <= params['endDate']]}
         data = calendar.fetch_calendar(date(2026, 12, 13), get)
         rows = data['groups']['dividends:EQ_BX']
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]['paymentDate'], '2026-12-20')
+        self.assertEqual(rows[0]['exDividendDate'], '2026-12-13')
+        self.assertNotIn('paymentDate', rows[0])
 
 
 class CalendarWorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -118,7 +123,7 @@ class CalendarWorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_earnings_state_is_removed_without_alerts_or_dividend_replay(self):
         old = snapshot([event()])['groups']
-        old['dividends:EQ_BX'][0].update(recordDate='2026-12-15', frequency=4)
+        old['dividends:EQ_BX'][0].update(recordDate='2026-12-15', frequency=4, paymentDate='2026-12-20')
         old['earnings:EQ_BX'] = [{'kind': 'earnings', 'symbol': 'BX', 'date': '2027-02-01'}]
         state = {'initialized': True, 'groups': old, 'missing': {'earnings:EQ_BX': 1}}
         send = AsyncMock()

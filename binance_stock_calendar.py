@@ -19,7 +19,7 @@ PATHS = {
     "dividends": "/bapi/equity/v1/public/equity/corporate-actions/dividends/by-date-range",
 }
 FIELDS = {
-    "dividends": ("exDividendDate", "paymentDate", "dividendAmount", "currency"),
+    "dividends": ("exDividendDate", "dividendAmount", "currency"),
 }
 NUMBERS = {"dividendAmount"}
 HEALTH = {}
@@ -31,7 +31,7 @@ def event_date(row):
 
 
 def is_upcoming(row, today):
-    return event_date(row) >= today or (row.get("paymentDate") or "") >= today
+    return event_date(row) >= today
 
 
 def dividend_groups(groups):
@@ -72,8 +72,7 @@ def parse_events(payload, kind):
 
 
 def fetch_calendar(today, get=get_json):
-    # Keep recent ex-dates when the associated cash payment is still upcoming.
-    start, end = today - timedelta(days=30), today + timedelta(days=90)
+    start, end = today, today + timedelta(days=90)
     requests = []
     day = start
     while day <= end:
@@ -116,7 +115,6 @@ def changes(previous, snapshot, blacklist=()):
 
 def describe(row):
     text = f"Экс: {row['exDividendDate']} · {row.get('dividendAmount') or '—'} {row.get('currency') or ''}"
-    text += f" · выплата: {row.get('paymentDate') or 'не указана'}"
     return escape(text)
 
 
